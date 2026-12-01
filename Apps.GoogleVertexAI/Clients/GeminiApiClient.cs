@@ -7,15 +7,20 @@ using Apps.GoogleVertexAI.Utils;
 using Polly;
 using Polly.Retry;
 using Blackbird.Applications.Sdk.Common.Exceptions;
+using Blackbird.Applications.Sdk.Common.Invocation;
 using Newtonsoft.Json;
 using RestSharp;
 using RestSharp.Serializers.NewtonsoftJson;
 
 namespace Apps.GoogleVertexAI.Clients;
 
-public abstract class GeminiApiClient : RestClient, IGeminiApiClient
+public abstract class GeminiApiClient(Logger? logger) 
+    : RestClient(
+        new RestClientOptions(BaseUrl) { Timeout = RequestTimeout },
+        configureSerialization: s => s.UseNewtonsoftJson(JsonOptions)), IGeminiApiClient
 {
     private const string BaseUrl = "https://generativelanguage.googleapis.com/";
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromMinutes(10);
 
     protected static readonly JsonSerializerSettings JsonOptions = new()
     {
@@ -31,16 +36,6 @@ public abstract class GeminiApiClient : RestClient, IGeminiApiClient
             RateLimitBackoff.RetryCount,
             (retryAttempt, result, _) => GetRetryDelay(retryAttempt, result.Result),
             (_, _, _, _) => Task.CompletedTask);
-
-    private readonly Blackbird.Applications.Sdk.Common.Invocation.Logger? _logger;
-
-    protected GeminiApiClient(
-        Blackbird.Applications.Sdk.Common.Invocation.Logger? logger) : base(
-            new RestClientOptions(BaseUrl),
-            configureSerialization: s => s.UseNewtonsoftJson(JsonOptions))
-    {
-        _logger = logger;
-    }
 
     public RestRequest CreateRequest(string resource, Method method = Method.Get)
         => new(resource, method);
@@ -100,27 +95,28 @@ public abstract class GeminiApiClient : RestClient, IGeminiApiClient
             return;
         }
 
-        var error = TryGetGoogleErrorMessage(response.Content);
+        string error = GetGoogleErrorMessage(response);
         var resource = request.Resource ?? "<unknown-resource>";
-        _logger?.LogError($"[GoogleGeminiFileSearch] Request to {resource} failed with status {response.StatusCode}: {error}", []);
+        logger?.LogError($"[GoogleGeminiFileSearch] Request to {resource} failed with status {response.StatusCode}: {error}", []);
         throw new PluginApplicationException($"{error} Request: {resource}");
     }
 
-    private static string TryGetGoogleErrorMessage(string? content)
+    private static string GetGoogleErrorMessage(RestResponse response)
     {
-        if (string.IsNullOrWhiteSpace(content))
-        {
-            return "Gemini API request failed.";
-        }
+        if (response.ResponseStatus == ResponseStatus.TimedOut)
+            return $"Gemini API request timed out after {RequestTimeout.TotalMinutes} min. Try a smaller file or the background action.";
 
+        if (string.IsNullOrWhiteSpace(response.Content))
+            return response.ErrorMessage ?? $"Gemini API request failed with status {(int)response.StatusCode}.";
+        
         try
         {
-            var envelope = JsonConvert.DeserializeObject<GeminiGoogleErrorEnvelope>(content, JsonOptions);
-            return envelope?.Error?.Message ?? content;
+            var envelope = JsonConvert.DeserializeObject<GeminiGoogleErrorEnvelope>(response.Content, JsonOptions);
+            return envelope?.Error?.Message ?? response.Content;
         }
         catch
         {
-            return content;
+            return response.Content;
         }
     }
 }
